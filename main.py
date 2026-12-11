@@ -26,6 +26,11 @@ try:
 except ImportError:  # pragma: no cover
     from bisect import bisect_right
 
+try:
+    from _heapq import heappush, heapreplace
+except ImportError:  # pragma: no cover
+    from heapq import heappush, heapreplace
+
 # --- fast integer parsing -------------------------------------------------
 # list(map(int, data.split())) is the usual fast path; the C JSON scanner
 # is measurably faster still on the large inputs.  The input format is
@@ -97,10 +102,28 @@ def cap_swar(items, W, total_v, max_v):
         if W <= 2000:
             _cap_cache[(W, f)] = params
     rep, H, dp, fm, sh, B = params
-    for w, v in items:
-        cand = (dp >> (w * f)) + v * rep
-        g = ((dp | H) - cand) & H
-        dp = cand ^ ((dp ^ cand) & (g - (g >> sh)))
+    # v * rep is a full-width big-int multiply per item.  When values
+    # repeat a lot (many more items than the value range), caching the
+    # addend per distinct v is measurably faster; when they do not, the
+    # dict traffic and retained big ints cost more than they save, so
+    # only cache then, and cap the cache's total size.
+    if len(items) > 8 * max_v:
+        addends = {}
+        limit = max(16, min(1024, (1 << 25) // ((W + 1) * f)))
+        for w, v in items:
+            add = addends.get(v)
+            if add is None:
+                add = v * rep
+                if len(addends) < limit:
+                    addends[v] = add
+            cand = (dp >> (w * f)) + add
+            g = ((dp | H) - cand) & H
+            dp = cand ^ ((dp ^ cand) & (g - (g >> sh)))
+    else:
+        for w, v in items:
+            cand = (dp >> (w * f)) + v * rep
+            g = ((dp | H) - cand) & H
+            dp = cand ^ ((dp ^ cand) & (g - (g >> sh)))
     return (dp & fm) - B
 
 
@@ -124,10 +147,27 @@ def val_swar(items, W, total_v, max_v, max_w):
     infb = INF.to_bytes(fb, "little")
     guard = int.from_bytes(infb * G + b"\x00" * (fb * (total_v + 1)), "little")
     dp = int.from_bytes(infb * G + b"\x00" * fb + infb * total_v, "little")
-    for w, v in items:
-        cand = (dp << (v * f)) + w * rep
-        g = ((cand | H) - dp) & H  # guard set where cand >= dp: keep dp
-        dp = ((cand ^ ((dp ^ cand) & (g - (g >> sh)))) & valid_mask) | guard
+    # Same addend caching as cap_swar, keyed by weight: w * rep is a
+    # full-width multiply, worth caching only when weights repeat a lot.
+    if len(items) > 8 * max_w:
+        addends = {}
+        limit = max(16, min(1024, (1 << 25) // (F * f)))
+        for w, v in items:
+            add = addends.get(w)
+            if add is None:
+                add = w * rep
+                if len(addends) < limit:
+                    addends[w] = add
+            cand = (dp << (v * f)) + add
+            g = ((cand | H) - dp) & H  # guard set where cand >= dp
+            dp = ((cand ^ ((dp ^ cand) & (g - (g >> sh))))
+                  & valid_mask) | guard
+    else:
+        for w, v in items:
+            cand = (dp << (v * f)) + w * rep
+            g = ((cand | H) - dp) & H  # guard set where cand >= dp
+            dp = ((cand ^ ((dp ^ cand) & (g - (g >> sh))))
+                  & valid_mask) | guard
     data = dp.to_bytes(F * fb, "little")
     for idx in range(F - 1, G - 1, -1):
         if int.from_bytes(data[idx * fb:(idx + 1) * fb], "little") <= W:
@@ -189,10 +229,29 @@ def pareto(items, W):
 
 # --- per-weight pruning for many-items/small-capacity cases ---------------
 def prune_by_weight(items, W):
+    # When items vastly outnumber the per-weight quotas (the kept set is
+    # at most ~W log W items), sorting every bucket wastes most of its
+    # work on values that will be discarded.  A bounded min-heap per
+    # weight keeps only the current top quota in one pass instead;
+    # measured ~2.5x faster at n=100k, W=20.  Zero-weight items always
+    # fit, so their quota is unlimited and they are all kept.
+    if len(items) > 32 * (W + 1):
+        buckets = [[] for _ in range(W + 1)]
+        quotas = [len(items)] + [W // w for w in range(1, W + 1)]
+        for w, v in items:
+            heap = buckets[w]
+            if len(heap) < quotas[w]:
+                heappush(heap, v)
+            elif v > heap[0]:
+                heapreplace(heap, v)
+        kept = [(0, v) for v in buckets[0]]
+        for w in range(1, W + 1):
+            kept += [(w, v) for v in buckets[w]]
+        return kept
     buckets = [[] for _ in range(W + 1)]
     for w, v in items:
         buckets[w].append(v)
-    kept = []
+    kept = [(0, v) for v in buckets[0]]
     for w in range(1, W + 1):
         vals = buckets[w]
         quota = W // w
@@ -203,8 +262,11 @@ def prune_by_weight(items, W):
 
 
 def solve_case(ws, vs, W):
-    if not ws or W == 0:
+    if not ws:
         return 0
+    if W == 0:
+        # Only zero-weight items fit, and all of them do.
+        return sum(v for w, v in zip(ws, vs) if w == 0)
     max_w_all = max(ws)
     if max_w_all <= W:
         if sum(ws) <= W:
